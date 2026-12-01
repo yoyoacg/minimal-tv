@@ -2,16 +2,21 @@ package com.minimal.tvlauncher
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
@@ -92,6 +97,8 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
     private lateinit var btnSwitchLine: TextView
     private lateinit var btnNetMode: TextView
     private lateinit var btnSubtitle: TextView
+    private lateinit var btnAutoBoot: TextView
+    private lateinit var btnOverlayPerm: TextView
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var dlnaReceiver: DlnaReceiver? = null
@@ -115,9 +122,25 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
 
     private var isCastingMode = false
     private var pausedForVod = false
+    private var pausedByLifecycle = false
+    private var autoLaunchOnBoot = true
+    private var bootWakeTimestampMs = 0L
+    private var bootReclaimCount = 0
     private var lastBackPressedMs = 0L
 
     private val prefsName = "minimal_tv_v3"
+    private val wakeLaunchRunnable = Runnable { bringSelfToFront("screen_on") }
+    private val reclaimFocusRunnable = Runnable { bringSelfToFront("reclaim_focus") }
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_ON || !autoLaunchOnBoot) return
+            bootWakeTimestampMs = SystemClock.elapsedRealtime()
+            bootReclaimCount = 0
+            // STR 待机亮屏后延迟 2000ms 拉回前台，避开原厂桌面抢占显示图层
+            uiHandler.removeCallbacks(wakeLaunchRunnable)
+            uiHandler.postDelayed(wakeLaunchRunnable, 2_000L)
+        }
+    }
     private val autoHideDrawerRunnable = Runnable {
         if (drawerRoot.visibility == View.VISIBLE) closeDrawer()
     }
@@ -137,12 +160,21 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
 
         val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         currentNetMode = runCatching {
             NetMode.valueOf(prefs.getString("net_mode", NetMode.AUTO.name) ?: NetMode.AUTO.name)
         }.getOrDefault(NetMode.AUTO)
         subtitlesEnabled = prefs.getBoolean("subtitles_enabled", true)
+        autoLaunchOnBoot = prefs.getBoolean("auto_launch_on_boot", true)
+        if (intent?.getBooleanExtra("from_boot_or_wake", false) == true) {
+            bootWakeTimestampMs = SystemClock.elapsedRealtime()
+            bootReclaimCount = 0
+        }
         playingChannelKey = prefs.getString("last_channel_key", "").orEmpty()
         focusedChannelKey = playingChannelKey
 
@@ -272,6 +304,8 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
         uiHandler.post(clockRunnable)
 
         dlnaReceiver = DlnaReceiver(this, "极简客厅电视", this).also { it.start() }
+        // 动态监听亮屏广播以兼容电视 STR 待机唤醒
+        registerReceiver(screenOnReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
 
         openDrawer()
         loadChannelsAndPlay(forceRefresh = false)
@@ -878,6 +912,8 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
         btnSwitchLine = createSideButton("切换当前频道线路") { switchNextLine() }
         btnNetMode = createSideButton("网络模式：自动") { cycleNetMode() }
         btnSubtitle = createSideButton("流内嵌字幕：开（优先中文）") { toggleSubtitles() }
+        btnAutoBoot = createSideButton("开机/唤醒自动进入：开") { toggleAutoBoot() }
+        btnOverlayPerm = createSideButton("授予唤醒置顶权限") { requestOverlayPermission() }
         val btnTvBox = createSideButton("打开内置影视仓点播（免插件）") {
             sideMenuPanel.visibility = View.GONE
             openInternalVod()
@@ -899,6 +935,8 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
         panel.addView(btnSwitchLine)
         panel.addView(btnNetMode)
         panel.addView(btnSubtitle)
+        panel.addView(btnAutoBoot)
+        panel.addView(btnOverlayPerm)
         panel.addView(btnTvBox)
         panel.addView(btnRefresh)
         panel.addView(btnOtherApps)
@@ -1381,14 +1419,82 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
         startActivity(intent)
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.getBooleanExtra("from_boot_or_wake", false) == true) {
+            bootWakeTimestampMs = SystemClock.elapsedRealtime()
+            bootReclaimCount = 0
+        }
+        resumeVideoSurface()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // 退后台或待机黑屏时立即停播并暂停 PlayerView，防止重新亮屏后原厂桌面遮挡造成有声无画面
+        pausedByLifecycle = true
+        uiHandler.removeCallbacks(preloadAdjacentRunnable)
+        runCatching { player.pause() }
+        runCatching { playerView.onPause() }
+    }
+
     override fun onResume() {
         super.onResume()
-        if (pausedForVod) {
-            pausedForVod = false
-            if (!isCastingMode && currentPlayingUrl.isNotEmpty()) {
-                runCatching { player.play() }
-            }
+        if (sideMenuPanel.visibility == View.VISIBLE) {
+            updateSideMenuTexts()
         }
+        resumeVideoSurface()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus || !autoLaunchOnBoot || pausedForVod || isFinishing || isDestroyed) return
+        // 开机/唤醒后 6 秒窗口内若被原厂桌面抢走焦点，延迟 1500ms 补拉 1 次回到前台
+        val withinWakeWindow = bootWakeTimestampMs > 0L &&
+            (SystemClock.elapsedRealtime() - bootWakeTimestampMs) in 0L..6_000L
+        if (withinWakeWindow && bootReclaimCount < 1) {
+            bootReclaimCount++
+            uiHandler.removeCallbacks(reclaimFocusRunnable)
+            uiHandler.postDelayed(reclaimFocusRunnable, 1_500L)
+        }
+    }
+
+    private fun resumeVideoSurface() {
+        val wasPaused = pausedForVod || pausedByLifecycle
+        pausedForVod = false
+        pausedByLifecycle = false
+
+        // 重绑 PlayerView 并调用 onResume，重建底层 SurfaceView 视频渲染图层
+        runCatching {
+            playerView.onResume()
+            playerView.player = null
+            playerView.player = player
+        }
+
+        if (isCastingMode) {
+            if (wasPaused) runCatching { player.play() }
+            return
+        }
+        if (wasPaused && currentPlayingUrl.isNotEmpty()) {
+            // 重建当前直播流媒体源，确保唤醒回前台后音画同步恢复
+            playUrl(currentPlayingUrl)
+        } else if (currentPlayingUrl.isNotEmpty() && player.playbackState == Player.STATE_READY && !player.isPlaying) {
+            runCatching { player.play() }
+        }
+    }
+
+    private fun bringSelfToFront(reason: String) {
+        if (isFinishing || isDestroyed) return
+        val wakeIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+            putExtra("from_boot_or_wake", true)
+            putExtra("wake_reason", reason)
+        }
+        runCatching { startActivity(wakeIntent) }
     }
 
     private fun launchTvBoxApp() {
@@ -1457,6 +1563,38 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
         Toast.makeText(this, if (subtitlesEnabled) "已开启流内嵌字幕（优先中文）" else "已关闭内嵌字幕", Toast.LENGTH_SHORT).show()
     }
 
+    private fun toggleAutoBoot() {
+        autoLaunchOnBoot = !autoLaunchOnBoot
+        getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("auto_launch_on_boot", autoLaunchOnBoot)
+            .apply()
+        updateSideMenuTexts()
+        Toast.makeText(this, if (autoLaunchOnBoot) "已开启开机/唤醒自动进入" else "已关闭开机/唤醒自动进入", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun hasOverlayPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+    }
+
+    private fun requestOverlayPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            Toast.makeText(this, "当前系统版本无需单独开启唤醒置顶权限", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = Uri.parse("package:$packageName")
+        val targetIntent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(targetIntent)
+            Toast.makeText(this, "请打开「极简电视」的显示在其他应用上层开关", Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+            openSystemSettings()
+            Toast.makeText(this, "请前往系统设置-应用权限开启悬浮窗/置顶权限", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun toggleSideMenu() {
         if (sideMenuPanel.visibility == View.VISIBLE) {
             sideMenuPanel.visibility = View.GONE
@@ -1482,6 +1620,8 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
             NetMode.IPV4_ONLY -> "网络模式：仅 IPv4 兼容源"
         }
         btnSubtitle.text = if (subtitlesEnabled) "流内嵌字幕：开（优先中文）" else "流内嵌字幕：关"
+        btnAutoBoot.text = if (autoLaunchOnBoot) "开机/唤醒自动进入：开" else "开机/唤醒自动进入：关"
+        btnOverlayPerm.text = if (hasOverlayPermission()) "唤醒置顶权限：已开启" else "授予唤醒置顶权限（去开启）"
     }
 
     private fun openDrawer() {
@@ -1743,6 +1883,7 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
 
     override fun onDestroy() {
         super.onDestroy()
+        runCatching { unregisterReceiver(screenOnReceiver) }
         uiHandler.removeCallbacksAndMessages(null)
         dlnaReceiver?.stop()
         runCatching { player.release() }

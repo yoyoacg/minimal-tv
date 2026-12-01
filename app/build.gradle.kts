@@ -12,8 +12,8 @@ android {
         applicationId = "com.minimal.tvlauncher"
         minSdk = 21
         targetSdk = 30
-        versionCode = 12
-        versionName = "3.9"
+        versionCode = 13
+        versionName = "3.10"
     }
 
     buildTypes {
