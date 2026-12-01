@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 极简电视应用图标：深蓝底 + 白色极简电视轮廓 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#1E3A8A"
+        android:pathData="M20,0 L88,0 A20,20 0 0 1 108,20 L108,88 A20,20 0 0 1 88,108 L20,108 A20,20 0 0 1 0,88 L0,20 A20,20 0 0 1 20,0 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M26,30 L82,30 A6,6 0 0 1 88,36 L88,70 A6,6 0 0 1 82,76 L26,76 A6,6 0 0 1 20,70 L20,36 A6,6 0 0 1 26,30 Z M26,36 L26,70 L82,70 L82,36 Z M40,80 L68,80 L68,85 L40,85 Z" />
+    <path
+        android:fillColor="#60A5FA"
+        android:pathData="M48,45 L64,53 L48,61 Z" />
+</vector>
