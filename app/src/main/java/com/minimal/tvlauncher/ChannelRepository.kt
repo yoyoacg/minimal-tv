@@ -93,6 +93,16 @@ object ChannelRepository {
         if (url.isNotEmpty()) failedUrls.add(url)
     }
 
+    // 播放中确认某线路持续卡顿：拉黑并清除其好源记忆，防止再次切回
+    fun markLineStalled(channelKey: String, url: String) {
+        if (url.isNotEmpty()) {
+            failedUrls.add(url)
+            if (channelKey.isNotEmpty() && preferredUrlByChannel[channelKey] == url) {
+                preferredUrlByChannel.remove(channelKey)
+            }
+        }
+    }
+
     fun markLineSuccess(channelKey: String, url: String) {
         if (channelKey.isNotEmpty() && url.isNotEmpty()) {
             failedUrls.remove(url)
@@ -116,7 +126,7 @@ object ChannelRepository {
         return if (firstHealthy >= 0) firstHealthy else 0
     }
 
-    // 探测单条 HTTP 线路是否可达：同时放行 2xx 与带 Location 的 3xx 跨协议跳转（ExoPlayer 支持自动跟随）
+    // 探测单条 HTTP 线路是否可达：放行 2xx 与带 Location 的 3xx 跨协议跳转，并过滤返回 HTML 报错页的假活源
     private fun probeHttpLineReachable(url: String, timeoutMs: Int = 3500): Boolean {
         val conn = runCatching {
             (URL(url).openConnection() as HttpURLConnection).apply {
@@ -129,7 +139,20 @@ object ChannelRepository {
         return try {
             val code = conn.responseCode
             val isRedirect = code in listOf(301, 302, 303, 307, 308) && !conn.getHeaderField("Location").isNullOrBlank()
-            code in 200..299 || isRedirect
+            if (isRedirect) return true
+            if (code !in 200..299) return false
+            val ct = conn.contentType.orEmpty().lowercase(Locale.US)
+            if (ct.contains("text/html")) return false
+            // 仅对 m3u8/文本索引快速读首段字节，排除空包或 HTML 错误页；TS 字节流直接放行避免额外耗时
+            val lowerUrl = url.lowercase(Locale.US)
+            if (lowerUrl.contains(".m3u8") || ct.contains("mpegurl") || ct.contains("text/")) {
+                val buf = ByteArray(256)
+                val n = conn.inputStream.read(buf)
+                if (n <= 0) return false
+                val head = String(buf, 0, n, Charsets.UTF_8).trimStart().lowercase(Locale.US)
+                if (head.startsWith("<!doctype") || head.startsWith("<html")) return false
+            }
+            true
         } catch (_: Exception) {
             false
         } finally {
@@ -363,7 +386,7 @@ object ChannelRepository {
     fun loadCategories(context: Context, netMode: NetMode, forceRefresh: Boolean): List<CategoryBucket> {
         if (forceRefresh) failedUrls.clear()
         val globalV6 = hasGlobalIpv6(context, allowSocketProbe = true)
-        val cacheFile = File(context.cacheDir, "m3u_cache_v312_${netMode.name}_$globalV6.txt")
+        val cacheFile = File(context.cacheDir, "m3u_cache_v313_${netMode.name}_$globalV6.txt")
         val rawTexts = mutableListOf<String>()
 
         val cacheValid = !forceRefresh &&
@@ -588,11 +611,22 @@ object ChannelRepository {
             }
         }
 
-        // 线路优先级排序：RTSP（成都电信单播） -> IPv6 -> IPv4
-        val protoRank = mapOf("RTSP" to 0, "IPv6" to 1, "IPv4" to 2)
+        // 线路优先级排序：RTSP -> 运营商直连字面 IPv6 -> 其他非教育网 IPv6 -> 非教育网 IPv4 -> 教育网跨网兜底源
+        fun lineQualityRank(line: StreamLine): Int {
+            if (line.proto == "RTSP") return 0
+            val lower = line.url.lowercase(Locale.US)
+            val isEduNet = lower.contains(".edu.cn")
+            if (isEduNet) return 4
+            val isLiteralV6 = lower.startsWith("http://[") || lower.startsWith("https://[")
+            return when {
+                line.proto == "IPv6" && isLiteralV6 -> 1
+                line.proto == "IPv6" -> 2
+                else -> 3
+            }
+        }
         val list = channelMap.values.toList()
         for (ch in list) {
-            ch.lines.sortBy { protoRank[it.proto] ?: 9 }
+            ch.lines.sortBy { lineQualityRank(it) }
         }
 
         val catRank = mapOf(

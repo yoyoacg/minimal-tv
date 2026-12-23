@@ -127,10 +127,14 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
     private var bootWakeTimestampMs = 0L
     private var bootReclaimCount = 0
     private var lastBackPressedMs = 0L
+    // 播放卡顿看门狗状态：区分首次缓冲与播放中途重缓冲
+    private var currentLineReachedReady = false
+    private val rebufferTimestampsMs = ArrayDeque<Long>()
 
     private val prefsName = "minimal_tv_v3"
     private val wakeLaunchRunnable = Runnable { bringSelfToFront("screen_on") }
     private val reclaimFocusRunnable = Runnable { bringSelfToFront("reclaim_focus") }
+    private val bufferingStallRunnable = Runnable { handleLineStall("缓冲超时") }
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != Intent.ACTION_SCREEN_ON || !autoLaunchOnBoot) return
@@ -178,10 +182,10 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
         playingChannelKey = prefs.getString("last_channel_key", "").orEmpty()
         focusedChannelKey = playingChannelKey
 
-        // 1. 初始化纯内存直连低延迟播放器（消除磁盘缓存锁与双解码器争抢）
+        // 1. 初始化纯内存直连低延迟播放器（适当放宽读超时减少弱网瞬断）
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(3500)
-            .setReadTimeoutMs(6000)
+            .setConnectTimeoutMs(4000)
+            .setReadTimeoutMs(8000)
             .setAllowCrossProtocolRedirects(true)
             .setUserAgent("ExoPlayer/1.4.1")
 
@@ -312,9 +316,9 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
     }
 
     private fun buildLowLatencyPlayer(): ExoPlayer {
-        // 保持 600ms 首帧秒开，同时将安全缓冲水位提高至 8 秒抗 HLS 切片抖动
+        // 1 秒快开 + 12 秒~30 秒安全缓冲池 + 卡顿后攒够 3.5 秒续播，显著抑制直播碎卡
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(8_000, 20_000, 600, 1_500)
+            .setBufferDurationsMs(12_000, 30_000, 1_000, 3_500)
             .build()
         return ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
@@ -335,6 +339,8 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
     private val mainPlayerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
             if (state == Player.STATE_READY) {
+                uiHandler.removeCallbacks(bufferingStallRunnable)
+                currentLineReachedReady = true
                 statusPill.visibility = View.GONE
                 if (!isCastingMode && currentPlayingUrl.isNotEmpty()) {
                     ChannelRepository.markLineSuccess(playingChannelKey, currentPlayingUrl)
@@ -342,45 +348,83 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
                     uiHandler.removeCallbacks(preloadAdjacentRunnable)
                     uiHandler.postDelayed(preloadAdjacentRunnable, 4000L)
                 }
-            } else if (state == Player.STATE_BUFFERING && !isCastingMode) {
+            } else if (state == Player.STATE_BUFFERING && !isCastingMode && !pausedByLifecycle && !pausedForVod) {
                 val ch = findPlayingChannel()
                 val proto = ch?.lines?.getOrNull(playingLineIdx)?.proto ?: ""
                 showCornerStatus("连接 ${ch?.name ?: "频道"} ($proto)...")
+
+                // 单次缓冲超过 6.5 秒自动换线，避免死磕假活/拥堵源
+                uiHandler.removeCallbacks(bufferingStallRunnable)
+                uiHandler.postDelayed(bufferingStallRunnable, 6_500L)
+
+                // 若播后 30 秒内连续卡顿达到 3 次，判定该源带宽不足，自动切到下一条流畅源
+                if (currentLineReachedReady) {
+                    val now = SystemClock.elapsedRealtime()
+                    rebufferTimestampsMs.addLast(now)
+                    while (rebufferTimestampsMs.isNotEmpty() && now - rebufferTimestampsMs.first() > 30_000L) {
+                        rebufferTimestampsMs.removeFirst()
+                    }
+                    if (rebufferTimestampsMs.size >= 3) {
+                        handleLineStall("频繁卡顿")
+                    }
+                }
+            } else if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+                uiHandler.removeCallbacks(bufferingStallRunnable)
             }
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            uiHandler.removeCallbacks(bufferingStallRunnable)
             if (isCastingMode) {
                 showCornerStatus("投屏播放失败，请检查手机网络")
                 return
             }
-            ChannelRepository.markLineFailed(currentPlayingUrl)
-            val ch = findPlayingChannel() ?: return
-            val gen = playGeneration
+            ChannelRepository.markLineStalled(playingChannelKey, currentPlayingUrl)
+            switchToNextHealthyLine(reason = null)
+        }
+    }
 
-            val nextIdx = (playingLineIdx + 1 until ch.lines.size)
-                .firstOrNull { !ChannelRepository.isLineFailed(ch.lines[it].url) }
+    // 卡顿看门狗触发：仅当该频道存在其他可用备用线路时才自动切线
+    private fun handleLineStall(reason: String) {
+        if (isCastingMode || pausedByLifecycle || pausedForVod || isFinishing || isDestroyed) return
+        val ch = findPlayingChannel() ?: return
+        val hasAnotherLine = ch.lines.indices.any {
+            it != playingLineIdx && !ChannelRepository.isLineFailed(ch.lines[it].url)
+        }
+        if (!hasAnotherLine) return
+        ChannelRepository.markLineStalled(playingChannelKey, currentPlayingUrl)
+        switchToNextHealthyLine(reason)
+    }
 
-            if (nextIdx != null) {
-                val nextLine = ch.lines[nextIdx]
-                if (nextLine.proto != "RTSP" && (ch.lines.size - nextIdx) > 1) {
-                    thread {
-                        val fastestIdx = ChannelRepository.probeFastestHttpLineIndex(ch, nextIdx)
-                        runOnUiThread {
-                            if (playGeneration != gen || isCastingMode) return@runOnUiThread
-                            playingLineIdx = fastestIdx
-                            playUrl(ch.lines[playingLineIdx].url)
-                            refreshDrawerListsOnly()
-                        }
+    // 统一故障/卡顿切线逻辑：优先在同协议层赛马选出最快可用线路
+    private fun switchToNextHealthyLine(reason: String?) {
+        val ch = findPlayingChannel() ?: return
+        val gen = playGeneration
+        val nextIdx = ((playingLineIdx + 1 until ch.lines.size) + (0 until playingLineIdx))
+            .firstOrNull { !ChannelRepository.isLineFailed(ch.lines[it].url) }
+
+        if (nextIdx != null) {
+            if (!reason.isNullOrEmpty()) {
+                showCornerStatus("当前线路$reason，自动切换流畅线路...")
+            }
+            val nextLine = ch.lines[nextIdx]
+            if (nextLine.proto != "RTSP" && ch.lines.size > 1) {
+                thread {
+                    val fastestIdx = ChannelRepository.probeFastestHttpLineIndex(ch, nextIdx)
+                    runOnUiThread {
+                        if (playGeneration != gen || isCastingMode) return@runOnUiThread
+                        playingLineIdx = fastestIdx
+                        playUrl(ch.lines[playingLineIdx].url)
+                        refreshDrawerListsOnly()
                     }
-                } else {
-                    playingLineIdx = nextIdx
-                    playUrl(nextLine.url)
-                    refreshDrawerListsOnly()
                 }
             } else {
-                showCornerStatus("${ch.name} 暂无可用线路，请按上下键换台")
+                playingLineIdx = nextIdx
+                playUrl(nextLine.url)
+                refreshDrawerListsOnly()
             }
+        } else {
+            showCornerStatus("${ch.name} 暂无可用线路，请按上下键换台")
         }
     }
 
@@ -1397,6 +1441,9 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
     }
 
     private fun playUrl(url: String) {
+        uiHandler.removeCallbacks(bufferingStallRunnable)
+        currentLineReachedReady = false
+        rebufferTimestampsMs.clear()
         currentPlayingUrl = url
         val mediaItem = MediaItem.fromUri(url)
         val source = if (url.startsWith("rtsp://")) {
@@ -1434,6 +1481,7 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
         // 退后台或待机黑屏时立即停播并暂停 PlayerView，防止重新亮屏后原厂桌面遮挡造成有声无画面
         pausedByLifecycle = true
         uiHandler.removeCallbacks(preloadAdjacentRunnable)
+        uiHandler.removeCallbacks(bufferingStallRunnable)
         runCatching { player.pause() }
         runCatching { playerView.onPause() }
     }
