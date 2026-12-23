@@ -1,12 +1,16 @@
 package com.minimal.tvlauncher
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.os.Build
 import android.util.Xml
 import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.InputStream
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -206,36 +210,130 @@ object ChannelRepository {
         }
     }
 
-    // 检测当前设备是否拥有可用的公网 IPv6 地址（排除回环、链路本地及 ULA 内网地址 fd00::/8）
-    fun hasGlobalIpv6(): Boolean {
-        return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return false
-            for (ni in interfaces) {
-                if (!ni.isUp || ni.isLoopback) continue
-                val addrs = ni.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet6Address &&
-                        !addr.isLoopbackAddress &&
-                        !addr.isLinkLocalAddress &&
-                        !addr.isSiteLocalAddress &&
-                        !addr.isMulticastAddress
-                    ) {
-                        val firstByte = addr.address[0].toInt() and 0xFE
-                        if (firstByte != 0xFC) return true
+    // 后台最近一次路由探测命中的 IPv6 出口地址缓存（供 UI 线程零阻塞展示）
+    @Volatile
+    private var lastProbedIpv6Desc: String? = null
+
+    // 判断是否为全球单播 IPv6 地址（2000::/3，例如电信 240e::、联通 2408::、移动 2409::）
+    private fun isGlobalUnicastIpv6(addr: Inet6Address): Boolean {
+        if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress || addr.isMulticastAddress || addr.isAnyLocalAddress) {
+            return false
+        }
+        val firstByte = addr.address[0].toInt() and 0xFF
+        return (firstByte and 0xE0) == 0x20
+    }
+
+    // 判断是否为 ULA 内网 IPv6 地址（fc00::/7，如路由器开启 NAT66 下发的 fd00::/8）
+    private fun isUlaIpv6(addr: Inet6Address): Boolean {
+        val firstByte = addr.address[0].toInt() and 0xFE
+        return firstByte == 0xFC
+    }
+
+    // 格式化 IPv6 简短展示（去掉 %eth0 作用域后缀）
+    private fun shortIpv6(addr: Inet6Address): String {
+        val raw = (addr.hostAddress ?: "").substringBefore('%')
+        return if (raw.length > 22) raw.take(19) + "..." else raw
+    }
+
+    // 三级公网 IPv6 检测：优先 ConnectivityManager.LinkProperties，其次逐网卡容错扫描，最后内核路由表探测
+    fun detectIpv6Summary(context: Context? = null, allowSocketProbe: Boolean = false): Pair<Boolean, String> {
+        // 1. Android 官方 ConnectivityManager 检测（不受 Android 11+ NetworkInterface SELinux 限制）
+        if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                if (cm != null) {
+                    val networks = buildList {
+                        cm.activeNetwork?.let { add(it) }
+                        @Suppress("DEPRECATION")
+                        cm.allNetworks.forEach { if (!contains(it)) add(it) }
+                    }
+                    var ulaWithDefaultRoute: String? = null
+                    for (net in networks) {
+                        val lp = cm.getLinkProperties(net) ?: continue
+                        val hasDefaultV6Route = lp.routes.any { route ->
+                            route.isDefaultRoute && route.destination.address is Inet6Address
+                        }
+                        for (la in lp.linkAddresses) {
+                            val addr = la.address
+                            if (addr is Inet6Address) {
+                                if (isGlobalUnicastIpv6(addr)) {
+                                    val desc = shortIpv6(addr)
+                                    lastProbedIpv6Desc = desc
+                                    return true to desc
+                                }
+                                if (ulaWithDefaultRoute == null && isUlaIpv6(addr) && hasDefaultV6Route) {
+                                    ulaWithDefaultRoute = "NAT66 ${shortIpv6(addr)}"
+                                }
+                            }
+                        }
+                    }
+                    if (ulaWithDefaultRoute != null) {
+                        lastProbedIpv6Desc = ulaWithDefaultRoute
+                        return true to ulaWithDefaultRoute
                     }
                 }
             }
-            false
-        } catch (_: Exception) {
-            false
         }
+
+        // 2. NetworkInterface 逐网卡容错扫描（单网卡异常不中断遍历）
+        runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                val ni = interfaces.nextElement()
+                val usable = runCatching { ni.isUp && !ni.isLoopback }.getOrDefault(true)
+                if (!usable) continue
+                val addrs = runCatching { ni.inetAddresses }.getOrNull() ?: continue
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet6Address && isGlobalUnicastIpv6(addr)) {
+                        val desc = shortIpv6(addr)
+                        lastProbedIpv6Desc = desc
+                        return true to desc
+                    }
+                }
+            }
+        }
+
+        // 3. 后台内核路由表探测（UDP connect 仅查路由表、不发包，兼容 NAT66 及隐藏网卡的电视盒子）
+        if (allowSocketProbe) {
+            val probed = probeKernelIpv6Route()
+            lastProbedIpv6Desc = probed
+            if (probed != null) return true to probed
+        } else {
+            lastProbedIpv6Desc?.let { return true to it }
+        }
+
+        return false to ""
+    }
+
+    // 通过 UDP connect 查询内核是否具备到达公网 IPv6（阿里公共 DNS 2400:3200::1）的默认出口路由
+    private fun probeKernelIpv6Route(): String? {
+        return runCatching {
+            DatagramSocket().use { sock ->
+                sock.connect(InetAddress.getByName("2400:3200::1"), 53)
+                val local = sock.localAddress
+                if (local is Inet6Address &&
+                    !local.isLoopbackAddress &&
+                    !local.isLinkLocalAddress &&
+                    !local.isAnyLocalAddress
+                ) {
+                    if (isGlobalUnicastIpv6(local)) shortIpv6(local) else "路由可达 ${shortIpv6(local)}"
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    // 检测当前设备是否拥有可用的公网 IPv6 连接能力
+    fun hasGlobalIpv6(context: Context? = null, allowSocketProbe: Boolean = false): Boolean {
+        return detectIpv6Summary(context, allowSocketProbe).first
     }
 
     // 加载并分类频道列表（优先使用 6 小时内缓存）
     fun loadCategories(context: Context, netMode: NetMode, forceRefresh: Boolean): List<CategoryBucket> {
         if (forceRefresh) failedUrls.clear()
-        val globalV6 = hasGlobalIpv6()
+        val globalV6 = hasGlobalIpv6(context, allowSocketProbe = true)
         val cacheFile = File(context.cacheDir, "m3u_cache_v32_${netMode.name}_$globalV6.txt")
         val rawTexts = mutableListOf<String>()
 

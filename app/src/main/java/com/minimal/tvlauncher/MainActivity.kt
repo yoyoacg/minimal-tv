@@ -1608,8 +1608,25 @@ class MainActivity : Activity(), DlnaReceiver.Listener {
     }
 
     private fun updateSideMenuTexts() {
-        val hasV6 = ChannelRepository.hasGlobalIpv6()
-        sideNetInfo.text = if (hasV6) "网络状态：已检测到公网 IPv6（高速直连）" else "网络状态：无公网 IPv6（当前走 IPv4 稳定源）"
+        val (hasV6, v6Desc) = ChannelRepository.detectIpv6Summary(this, allowSocketProbe = false)
+        sideNetInfo.text = if (hasV6) {
+            "网络状态：已检测到公网 IPv6（$v6Desc）"
+        } else {
+            "网络状态：无公网 IPv6（当前走 IPv4 稳定源）"
+        }
+        // 异步执行内核 IPv6 路由复核，避免部分盒子隐藏网卡导致首屏误判
+        if (!hasV6) {
+            thread {
+                val (probedOk, probedDesc) = ChannelRepository.detectIpv6Summary(this, allowSocketProbe = true)
+                if (probedOk) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            sideNetInfo.text = "网络状态：已检测到公网 IPv6（$probedDesc）"
+                        }
+                    }
+                }
+            }
+        }
         sideCastInfo.text = "手机投屏设备名：极简客厅电视 (${dlnaReceiver?.localIp ?: "0.0.0.0"}:${dlnaReceiver?.httpPort ?: 8200})"
         val ch = findPlayingChannel()
         btnSwitchLine.text = if (ch != null) "切换线路（当前 ${playingLineIdx + 1}/${ch.lines.size} · ${ch.lines[playingLineIdx].proto}）" else "切换当前频道线路"
