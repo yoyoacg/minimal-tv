@@ -73,10 +73,17 @@ object ChannelRepository {
         "https://raw.githubusercontent.com/suxuang/myIPTV/main/ipv6.m3u"
     )
 
-    // 国内 IPv4 兜底源
+    // 双栈混合优质源（含大量运营商直连字面 IPv6 与多路 CDN 线路，按真实协议自动归类）
+    private val mixedQualitySources = listOf(
+        "https://raw.githubusercontent.com/BigBigGrandG/IPTV-URL/release/Gather.m3u"
+    )
+
+    // 国内正规 CDN IPv4 兜底源
     private val ipv4Sources = listOf(
+        "https://live.zbds.top/tv/iptv4.m3u",
+        "https://freetv.us.ci/live.m3u",
+        "https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u",
         "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/ipv4/result.m3u",
-        "https://raw.githubusercontent.com/suxuang/myIPTV/main/ipv4.m3u",
         "https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u"
     )
 
@@ -386,7 +393,7 @@ object ChannelRepository {
     fun loadCategories(context: Context, netMode: NetMode, forceRefresh: Boolean): List<CategoryBucket> {
         if (forceRefresh) failedUrls.clear()
         val globalV6 = hasGlobalIpv6(context, allowSocketProbe = true)
-        val cacheFile = File(context.cacheDir, "m3u_cache_v313_${netMode.name}_$globalV6.txt")
+        val cacheFile = File(context.cacheDir, "m3u_cache_v314_${netMode.name}_$globalV6.txt")
         val rawTexts = mutableListOf<String>()
 
         val cacheValid = !forceRefresh &&
@@ -397,15 +404,20 @@ object ChannelRepository {
         if (cacheValid) {
             rawTexts.add(cacheFile.readText(Charsets.UTF_8))
         } else {
-            // 为每个来源标注来源类型，确保 IPv6 列表里的域名源不被误判为 IPv4
+            // 为每个来源标注来源类型，确保纯 IPv6 清单域名源准确归类、混合源按真实协议拆分
             val sourcePairs: List<Pair<String, String>> = when (netMode) {
                 NetMode.CHENGDU_TELECOM -> listOf(CHENGDU_TELECOM_SOURCE to "#MINIMAL_SRC_RTSP")
-                NetMode.IPV6_ONLY -> ipv6Sources.map { it to "#MINIMAL_SRC_IPV6" }
-                NetMode.IPV4_ONLY -> ipv4Sources.map { it to "#MINIMAL_SRC_IPV4" }
+                NetMode.IPV6_ONLY -> ipv6Sources.map { it to "#MINIMAL_SRC_IPV6" } +
+                    mixedQualitySources.map { it to "#MINIMAL_SRC_MIXED" }
+                NetMode.IPV4_ONLY -> ipv4Sources.map { it to "#MINIMAL_SRC_IPV4" } +
+                    mixedQualitySources.map { it to "#MINIMAL_SRC_MIXED" }
                 NetMode.AUTO -> if (globalV6) {
-                    ipv6Sources.map { it to "#MINIMAL_SRC_IPV6" } + ipv4Sources.take(1).map { it to "#MINIMAL_SRC_IPV4" }
+                    ipv6Sources.map { it to "#MINIMAL_SRC_IPV6" } +
+                        mixedQualitySources.map { it to "#MINIMAL_SRC_MIXED" } +
+                        ipv4Sources.take(2).map { it to "#MINIMAL_SRC_IPV4" }
                 } else {
-                    ipv4Sources.map { it to "#MINIMAL_SRC_IPV4" }
+                    ipv4Sources.map { it to "#MINIMAL_SRC_IPV4" } +
+                        mixedQualitySources.map { it to "#MINIMAL_SRC_MIXED" }
                 }
             }
             val merged = StringBuilder()
@@ -558,7 +570,7 @@ object ChannelRepository {
                     fromIpv6List = true
                     continue
                 }
-                if (line == "#MINIMAL_SRC_IPV4" || line == "#MINIMAL_SRC_RTSP") {
+                if (line == "#MINIMAL_SRC_IPV4" || line == "#MINIMAL_SRC_RTSP" || line == "#MINIMAL_SRC_MIXED") {
                     fromIpv6List = false
                     continue
                 }
@@ -569,10 +581,12 @@ object ChannelRepository {
                 } else if ((line.startsWith("rtsp://") || line.startsWith("http://") || line.startsWith("https://")) && currentName.isNotEmpty()) {
                     val isPlaceholder = currentGroup.contains("更新时间") || datePattern.matches(currentName)
                     val isPrivateLan = isPrivateLanUrl(line)
+                    // 彻底剔除教育网 (.edu.cn) 源，避免家庭宽带跨网晚高峰高丢包卡顿
+                    val isEduNet = line.lowercase(Locale.US).contains(".edu.cn")
                     val isRtsp = line.startsWith("rtsp://")
                     val isLiteralIpv6 = line.startsWith("http://[") || line.startsWith("https://[")
                     val isLiteralIpv4 = literalIpv4Pattern.containsMatchIn(line)
-                    // 字面 IPv6 或来自 IPv6 源清单的非纯 IPv4 域名源均归为 IPv6 优先线路
+                    // 字面 IPv6 或来自纯 IPv6 清单的非纯 IPv4 域名源均归为 IPv6 优先线路
                     val isIpv6Url = isLiteralIpv6 || (fromIpv6List && !isRtsp && !isLiteralIpv4)
                     val proto = when {
                         isRtsp -> "RTSP"
@@ -587,7 +601,7 @@ object ChannelRepository {
                         NetMode.AUTO -> !isRtsp && (if (globalV6) true else !isLiteralIpv6)
                     }
 
-                    if (!isPlaceholder && !isPrivateLan && allowed) {
+                    if (!isPlaceholder && !isPrivateLan && !isEduNet && allowed) {
                         val key = normalizeChannelKey(currentName)
                         if (key.isNotEmpty()) {
                             val cat = classifyChannel(currentName, currentGroup)
@@ -611,12 +625,10 @@ object ChannelRepository {
             }
         }
 
-        // 线路优先级排序：RTSP -> 运营商直连字面 IPv6 -> 其他非教育网 IPv6 -> 非教育网 IPv4 -> 教育网跨网兜底源
+        // 线路优先级排序：RTSP -> 运营商直连字面 IPv6 -> 其他 IPv6 域名源 -> 正规 CDN IPv4 源
         fun lineQualityRank(line: StreamLine): Int {
             if (line.proto == "RTSP") return 0
             val lower = line.url.lowercase(Locale.US)
-            val isEduNet = lower.contains(".edu.cn")
-            if (isEduNet) return 4
             val isLiteralV6 = lower.startsWith("http://[") || lower.startsWith("https://[")
             return when {
                 line.proto == "IPv6" && isLiteralV6 -> 1
