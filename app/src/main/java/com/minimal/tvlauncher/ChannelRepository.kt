@@ -116,46 +116,56 @@ object ChannelRepository {
         return if (firstHealthy >= 0) firstHealthy else 0
     }
 
-    // 对剩余多条 HTTP 线路并发赛马探测，返回最先响应 200 的索引
-    fun probeFastestHttpLineIndex(ch: TvChannel, startIdx: Int): Int {
-        val candidates = mutableListOf<Pair<Int, String>>()
-        for (i in startIdx until ch.lines.size) {
-            val line = ch.lines[i]
-            if (!line.url.startsWith("rtsp://") && !failedUrls.contains(line.url)) {
-                candidates.add(i to line.url)
-                if (candidates.size >= 4) break
+    // 探测单条 HTTP 线路是否可达：同时放行 2xx 与带 Location 的 3xx 跨协议跳转（ExoPlayer 支持自动跟随）
+    private fun probeHttpLineReachable(url: String, timeoutMs: Int = 3500): Boolean {
+        val conn = runCatching {
+            (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "ExoPlayer/1.4.1")
+            }
+        }.getOrNull() ?: return false
+        return try {
+            val code = conn.responseCode
+            val isRedirect = code in listOf(301, 302, 303, 307, 308) && !conn.getHeaderField("Location").isNullOrBlank()
+            code in 200..299 || isRedirect
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    // 对一组候选线路并发赛马探测，返回最先可达的线路索引；全部失败返回 -1
+    private fun raceHttpCandidates(ch: TvChannel, candidates: List<Pair<Int, String>>): Int {
+        if (candidates.isEmpty()) return -1
+        if (candidates.size == 1) {
+            val (idx, url) = candidates[0]
+            return if (probeHttpLineReachable(url, 3500)) {
+                markLineSuccess(ch.key, url)
+                idx
+            } else {
+                markLineFailed(url)
+                -1
             }
         }
-        if (candidates.size <= 1) return candidates.firstOrNull()?.first ?: startIdx
 
         val pool = Executors.newFixedThreadPool(candidates.size)
         val completion = ExecutorCompletionService<Int>(pool)
         try {
             for ((idx, url) in candidates) {
                 completion.submit {
-                    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 2800
-                        readTimeout = 2800
-                        instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "ExoPlayer/1.4.1")
-                    }
-                    try {
-                        if (conn.responseCode in 200..299) {
-                            markLineSuccess(ch.key, url)
-                            idx
-                        } else {
-                            markLineFailed(url)
-                            -1
-                        }
-                    } catch (_: Exception) {
+                    if (probeHttpLineReachable(url, 3500)) {
+                        markLineSuccess(ch.key, url)
+                        idx
+                    } else {
                         markLineFailed(url)
                         -1
-                    } finally {
-                        conn.disconnect()
                     }
                 }
             }
-            val deadline = System.currentTimeMillis() + 3000L
+            val deadline = System.currentTimeMillis() + 3800L
             repeat(candidates.size) {
                 val remain = (deadline - System.currentTimeMillis()).coerceAtLeast(50L)
                 val future = completion.poll(remain, TimeUnit.MILLISECONDS) ?: return@repeat
@@ -166,10 +176,39 @@ object ChannelRepository {
         } finally {
             pool.shutdownNow()
         }
-        return candidates.first().first
+        return -1
     }
 
-    // 后台静默预热前 N 个热门频道的线路，提前锁定秒开好源并拉黑死链
+    // 按协议分层赛马探测：只要还有未失败的 IPv6 线路，先仅在 IPv6 中竞速，全部不可达才降级 IPv4
+    fun probeFastestHttpLineIndex(ch: TvChannel, startIdx: Int): Int {
+        val remaining = mutableListOf<Pair<Int, StreamLine>>()
+        for (i in startIdx until ch.lines.size) {
+            val line = ch.lines[i]
+            if (!line.url.startsWith("rtsp://") && !failedUrls.contains(line.url)) {
+                remaining.add(i to line)
+            }
+        }
+        if (remaining.isEmpty()) return startIdx.coerceIn(0, (ch.lines.size - 1).coerceAtLeast(0))
+
+        val ipv6Candidates = remaining.filter { it.second.proto == "IPv6" }.take(4).map { it.first to it.second.url }
+        if (ipv6Candidates.isNotEmpty()) {
+            val v6Winner = raceHttpCandidates(ch, ipv6Candidates)
+            if (v6Winner >= 0) return v6Winner
+            // 若该频道还有未测过的 IPv6 线路，先交给 ExoPlayer 真实尝试，不急于切到 IPv4
+            val nextUntriedV6 = remaining.firstOrNull { it.second.proto == "IPv6" && !failedUrls.contains(it.second.url) }
+            if (nextUntriedV6 != null) return nextUntriedV6.first
+        }
+
+        val fallbackCandidates = remaining.filter { it.second.proto != "IPv6" }.take(4).map { it.first to it.second.url }
+        if (fallbackCandidates.isNotEmpty()) {
+            val v4Winner = raceHttpCandidates(ch, fallbackCandidates)
+            if (v4Winner >= 0) return v4Winner
+            return fallbackCandidates.first().first
+        }
+        return remaining.first().first
+    }
+
+    // 后台静默预热前 N 个热门频道的线路，优先探测 IPv6 并放行 302 跳转，避免误拉黑 IPv6 源
     fun warmUpTopChannels(channels: List<TvChannel>, limit: Int = 20) {
         val targets = channels.take(limit)
         val pool = Executors.newFixedThreadPool(4)
@@ -177,24 +216,14 @@ object ChannelRepository {
             for (ch in targets) {
                 if (preferredUrlByChannel.containsKey(ch.key)) continue
                 pool.submit {
-                    val httpLines = ch.lines.filter { !it.url.startsWith("rtsp://") && !failedUrls.contains(it.url) }.take(3)
+                    val v6Lines = ch.lines.filter { it.proto == "IPv6" && !failedUrls.contains(it.url) }.take(3)
+                    val httpLines = if (v6Lines.isNotEmpty()) {
+                        v6Lines
+                    } else {
+                        ch.lines.filter { !it.url.startsWith("rtsp://") && !failedUrls.contains(it.url) }.take(3)
+                    }
                     for (line in httpLines) {
-                        val conn = runCatching {
-                            (URL(line.url).openConnection() as HttpURLConnection).apply {
-                                connectTimeout = 2600
-                                readTimeout = 2600
-                                instanceFollowRedirects = true
-                                setRequestProperty("User-Agent", "ExoPlayer/1.4.1")
-                            }
-                        }.getOrNull() ?: continue
-                        val ok = try {
-                            conn.responseCode in 200..299
-                        } catch (_: Exception) {
-                            false
-                        } finally {
-                            conn.disconnect()
-                        }
-                        if (ok) {
+                        if (probeHttpLineReachable(line.url, 3200)) {
                             markLineSuccess(ch.key, line.url)
                             break
                         } else {
@@ -334,7 +363,7 @@ object ChannelRepository {
     fun loadCategories(context: Context, netMode: NetMode, forceRefresh: Boolean): List<CategoryBucket> {
         if (forceRefresh) failedUrls.clear()
         val globalV6 = hasGlobalIpv6(context, allowSocketProbe = true)
-        val cacheFile = File(context.cacheDir, "m3u_cache_v32_${netMode.name}_$globalV6.txt")
+        val cacheFile = File(context.cacheDir, "m3u_cache_v312_${netMode.name}_$globalV6.txt")
         val rawTexts = mutableListOf<String>()
 
         val cacheValid = !forceRefresh &&
@@ -345,19 +374,25 @@ object ChannelRepository {
         if (cacheValid) {
             rawTexts.add(cacheFile.readText(Charsets.UTF_8))
         } else {
-            val sourceUrls = when (netMode) {
-                NetMode.CHENGDU_TELECOM -> listOf(CHENGDU_TELECOM_SOURCE)
-                NetMode.IPV6_ONLY -> ipv6Sources
-                NetMode.IPV4_ONLY -> ipv4Sources
-                NetMode.AUTO -> if (globalV6) ipv6Sources + ipv4Sources.take(1) else ipv4Sources
+            // 为每个来源标注来源类型，确保 IPv6 列表里的域名源不被误判为 IPv4
+            val sourcePairs: List<Pair<String, String>> = when (netMode) {
+                NetMode.CHENGDU_TELECOM -> listOf(CHENGDU_TELECOM_SOURCE to "#MINIMAL_SRC_RTSP")
+                NetMode.IPV6_ONLY -> ipv6Sources.map { it to "#MINIMAL_SRC_IPV6" }
+                NetMode.IPV4_ONLY -> ipv4Sources.map { it to "#MINIMAL_SRC_IPV4" }
+                NetMode.AUTO -> if (globalV6) {
+                    ipv6Sources.map { it to "#MINIMAL_SRC_IPV6" } + ipv4Sources.take(1).map { it to "#MINIMAL_SRC_IPV4" }
+                } else {
+                    ipv4Sources.map { it to "#MINIMAL_SRC_IPV4" }
+                }
             }
             val merged = StringBuilder()
-            for (url in sourceUrls) {
+            for ((url, tag) in sourcePairs) {
                 try {
                     val text = fetchText(url, 6000)
                     if (text.contains("#EXTINF")) {
-                        rawTexts.add(text)
-                        merged.append(text).append("\n")
+                        val tagged = "$tag\n$text"
+                        rawTexts.add(tagged)
+                        merged.append(tagged).append("\n")
                     }
                 } catch (_: Exception) {
                 }
@@ -486,14 +521,24 @@ object ChannelRepository {
         val channelMap = LinkedHashMap<String, TvChannel>()
         val groupPattern = Regex("""group-title="([^"]*)"""")
         val datePattern = Regex("""^\d{4}[-/]\d{2}[-/]\d{2}.*""")
+        val literalIpv4Pattern = Regex("""^https?://\d{1,3}(?:\.\d{1,3}){3}(?:[:/]|$)""")
 
         for (content in rawTexts) {
             var currentName = ""
             var currentGroup = ""
+            var fromIpv6List = false
 
             for (rawLine in content.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
+                if (line == "#MINIMAL_SRC_IPV6") {
+                    fromIpv6List = true
+                    continue
+                }
+                if (line == "#MINIMAL_SRC_IPV4" || line == "#MINIMAL_SRC_RTSP") {
+                    fromIpv6List = false
+                    continue
+                }
 
                 if (line.startsWith("#EXTINF:")) {
                     currentName = line.substringAfterLast(",", "").trim()
@@ -502,7 +547,10 @@ object ChannelRepository {
                     val isPlaceholder = currentGroup.contains("更新时间") || datePattern.matches(currentName)
                     val isPrivateLan = isPrivateLanUrl(line)
                     val isRtsp = line.startsWith("rtsp://")
-                    val isIpv6Url = line.startsWith("http://[") || line.startsWith("https://[")
+                    val isLiteralIpv6 = line.startsWith("http://[") || line.startsWith("https://[")
+                    val isLiteralIpv4 = literalIpv4Pattern.containsMatchIn(line)
+                    // 字面 IPv6 或来自 IPv6 源清单的非纯 IPv4 域名源均归为 IPv6 优先线路
+                    val isIpv6Url = isLiteralIpv6 || (fromIpv6List && !isRtsp && !isLiteralIpv4)
                     val proto = when {
                         isRtsp -> "RTSP"
                         isIpv6Url -> "IPv6"
@@ -512,8 +560,8 @@ object ChannelRepository {
                     val allowed = when (netMode) {
                         NetMode.CHENGDU_TELECOM -> isRtsp
                         NetMode.IPV6_ONLY -> isIpv6Url
-                        NetMode.IPV4_ONLY -> !isRtsp && !isIpv6Url
-                        NetMode.AUTO -> !isRtsp && (if (globalV6) true else !isIpv6Url)
+                        NetMode.IPV4_ONLY -> !isRtsp && !isLiteralIpv6
+                        NetMode.AUTO -> !isRtsp && (if (globalV6) true else !isLiteralIpv6)
                     }
 
                     if (!isPlaceholder && !isPrivateLan && allowed) {
@@ -687,32 +735,18 @@ object ChannelRepository {
         return merged
     }
 
-    // 轻量无干扰预热：为主播放稳定 4 秒后的相邻频道锁定最快可用线路并预热 DNS/TCP（不抢带宽不写磁盘）
+    // 轻量无干扰预热：为主播放稳定 4 秒后的相邻频道锁定最快可用线路（优先 IPv6 并兼容 302 跳转）
     fun warmUpSingleChannelLine(ch: TvChannel) {
         if (ch.actionType != "STREAM" || ch.lines.isEmpty()) return
         if (preferredUrlByChannel.containsKey(ch.key)) return
-        val httpLines = ch.lines.filter { !it.url.startsWith("rtsp://") && !failedUrls.contains(it.url) }.take(3)
+        val v6Lines = ch.lines.filter { it.proto == "IPv6" && !failedUrls.contains(it.url) }.take(3)
+        val httpLines = if (v6Lines.isNotEmpty()) {
+            v6Lines
+        } else {
+            ch.lines.filter { !it.url.startsWith("rtsp://") && !failedUrls.contains(it.url) }.take(3)
+        }
         for (line in httpLines) {
-            val conn = runCatching {
-                (URL(line.url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 2200
-                    readTimeout = 2200
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "ExoPlayer/1.4.1")
-                }
-            }.getOrNull() ?: continue
-            val ok = try {
-                if (conn.responseCode in 200..299) {
-                    val buf = ByteArray(1024)
-                    conn.inputStream.read(buf)
-                    true
-                } else false
-            } catch (_: Exception) {
-                false
-            } finally {
-                conn.disconnect()
-            }
-            if (ok) {
+            if (probeHttpLineReachable(line.url, 3000)) {
                 markLineSuccess(ch.key, line.url)
                 break
             } else {
